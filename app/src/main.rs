@@ -2,7 +2,7 @@ use axum::{Router, routing::get};
 use tokio::signal::unix::{SignalKind, signal};
 
 fn app(version: String) -> Router {
-    let greeting = format!("Hello, world!\nversion: {version}\n");
+    let greeting = format!("Hello from Rust on AWS!\nversion: {version}\n");
     Router::new()
         .route("/", get(move || async move { greeting }))
         .route("/health", get(|| async { "ok" }))
@@ -45,7 +45,7 @@ mod tests {
     async fn root_says_hello_with_version() {
         let (status, body) = fetch("/").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(body, "Hello, world!\nversion: abc123\n");
+        assert_eq!(body, "Hello from Rust on AWS!\nversion: abc123\n");
     }
 
     #[tokio::test]
