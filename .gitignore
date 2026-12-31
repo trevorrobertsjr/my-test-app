@@ -1,0 +1,17 @@
+# Rust
+target/
+
+# Node / CDK
+node_modules/
+cdk.out/
+*.tsbuildinfo
+
+# Local environment and credentials
+.env
+.env.*
+*.pem
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
