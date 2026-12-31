@@ -12,19 +12,37 @@ your account already uses for GitHub Actions.
 
 ## Steps
 
-1. Find your default VPC and its subnets:
+1. Find the public Route 53 zone for `hello.vmtrooper.com`, the default VPC and
+   its subnets. These commands assume `vmtrooper.com` is the zone serving the
+   record. If you delegated the subdomain to a separate public zone, use that
+   zone's name instead. Keep the trailing dot in the query.
 
    ```sh
+   ZONE_IDS=$(aws route53 list-hosted-zones --output text \
+     --query 'HostedZones[?Name == `"vmtrooper.com."` && Config.PrivateZone == `false`].Id')
+   HOSTED_ZONE_ID=${ZONE_IDS#/hostedzone/}
+   case "$HOSTED_ZONE_ID" in
+     ''|*[[:space:]]*|*/*)
+       unset HOSTED_ZONE_ID
+       echo "Expected one public zone. Check the AWS profile and Route 53 delegation." >&2
+       ;;
+   esac
+
    VPC_ID=$(aws ec2 describe-vpcs --region us-east-1 \
      --filters Name=is-default,Values=true \
      --query 'Vpcs[0].VpcId' --output text)
    SUBNET_IDS=$(aws ec2 describe-subnets --region us-east-1 \
      --filters Name=vpc-id,Values=$VPC_ID \
      --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
-   echo "$VPC_ID $SUBNET_IDS"
+   echo "${HOSTED_ZONE_ID:?Select the public hosted zone first} $VPC_ID $SUBNET_IDS"
    ```
 
-2. Create the roles, certificate and asset bucket. From the repository root:
+   If several public zones match, compare their name servers with the domain's
+   delegation. Set `HOSTED_ZONE_ID` to the matching zone ID without the
+   `/hostedzone/` prefix. For a failed first attempt, see [Retrying setup](#retrying-setup).
+
+2. Create the roles, certificate and asset bucket. Run this in the same shell
+   from the repository root.
 
    ```sh
    aws cloudformation deploy \
@@ -33,9 +51,9 @@ your account already uses for GitHub Actions.
      --template-file iam/setup.yaml \
      --capabilities CAPABILITY_NAMED_IAM \
      --parameter-overrides \
-       HostedZoneId=YOUR_HOSTED_ZONE_ID \
-       VpcId=$VPC_ID \
-       SubnetIds=$SUBNET_IDS
+       "HostedZoneId=${HOSTED_ZONE_ID:?Run step 1 first}" \
+       "VpcId=${VPC_ID:?Run step 1 first}" \
+       "SubnetIds=${SUBNET_IDS:?Run step 1 first}"
    ```
 
    It waits for the certificate to be validated through DNS.
@@ -68,6 +86,27 @@ same if you add a subnet to the default VPC.
 
 If you copy this project, also change the names at the top of
 `infra/lib/app-stack.ts`.
+
+## Retrying setup
+
+If the first creation of `my-test-app-setup` failed parameter validation and
+reached `ROLLBACK_COMPLETE`, delete the failed stack before retrying. This
+command selects only that status and deletes by stack ID. It skips a working
+stack or one in `UPDATE_ROLLBACK_COMPLETE`.
+
+```sh
+FAILED_STACK_ID=$(aws cloudformation describe-stacks --region us-east-1 \
+  --stack-name my-test-app-setup \
+  --query "Stacks[?StackStatus == 'ROLLBACK_COMPLETE'].StackId" --output text)
+case "$FAILED_STACK_ID" in
+  arn:aws:cloudformation:us-east-1:*:stack/my-test-app-setup/*)
+    aws cloudformation delete-stack --region us-east-1 --stack-name "$FAILED_STACK_ID" &&
+    aws cloudformation wait stack-delete-complete --region us-east-1 --stack-name "$FAILED_STACK_ID"
+    ;;
+esac
+```
+
+After deletion finishes, repeat steps 1 and 2 with the corrected values.
 
 ## Roles
 
