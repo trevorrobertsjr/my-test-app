@@ -15,3 +15,6 @@ cdk.out/
 .DS_Store
 .idea/
 .vscode/
+
+# Contains the AWS account ID
+cdk.context.json
