@@ -287,6 +287,44 @@ Resources:
                   - ec2:UpdateSecurityGroupRuleDescriptionsIngress
                 Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group-rule/*
 
+        - PolicyName: group-tags
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: TagOwnGroup
+                Effect: Allow
+                Action: autoscaling:CreateOrUpdateTags
+                Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/app: my-test-app
+                  StringEqualsIfExists:
+                    aws:RequestTag/app: my-test-app
+              # Creating a tagged group also needs CreateOrUpdateTags, before the
+              # group has any tags. AWS has no condition for "only while creating",
+              # so this is limited to the names CloudFormation generates for this
+              # stack's group, and never applies to a group with an app tag.
+              - Sid: TagNewGroup
+                Effect: Allow
+                Action: autoscaling:CreateOrUpdateTags
+                Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-GroupASG*
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/app: my-test-app
+                  "Null":
+                    aws:ResourceTag/app: "true"
+              - Sid: UntagOwnGroup
+                Effect: Allow
+                Action: autoscaling:DeleteTags
+                Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/app: my-test-app
+                  ForAllValues:StringNotEquals:
+                    aws:TagKeys: app
+                  "Null":
+                    aws:TagKeys: "false"
+
         - PolicyName: load-balancer-and-dns
           PolicyDocument:
             Version: "2012-10-17"
@@ -427,6 +465,7 @@ Resources:
                 autoscaling:LaunchTemplateVersionSpecified: "true"
               "Null":
                 autoscaling:LaunchConfigurationName: "true"
+                autoscaling:LoadBalancerNames: "true" # no Classic Load Balancers
                 autoscaling:VPCZoneIdentifiers: "false"
               ForAllValues:StringEquals:
                 autoscaling:InstanceTypes: t9g.nano
@@ -453,8 +492,8 @@ Resources:
                 autoscaling:InstanceTypes: t9g.nano
                 autoscaling:TargetCapacityTypes: spot
                 autoscaling:VPCZoneIdentifiers: !Ref SubnetIds
-          # Deleting a group first shrinks it to zero, without naming a
-          # template. Growing it again needs UpdateGroup, above.
+          # Deleting a group first shrinks it to zero, usually without naming a
+          # template or subnets. If they are named, the usual limits apply.
           - Sid: EmptyGroup
             Effect: Allow
             Action: autoscaling:UpdateAutoScalingGroup
@@ -464,6 +503,14 @@ Resources:
                 aws:ResourceTag/app: my-test-app
               NumericEquals:
                 autoscaling:MaxSize: "0"
+              BoolIfExists:
+                autoscaling:LaunchTemplateVersionSpecified: "true"
+              "Null":
+                autoscaling:LaunchConfigurationName: "true"
+              ForAllValues:StringEquals:
+                autoscaling:InstanceTypes: t9g.nano
+                autoscaling:TargetCapacityTypes: spot
+                autoscaling:VPCZoneIdentifiers: !Ref SubnetIds
           - Sid: ManageOwnGroup
             Effect: Allow
             Action:
@@ -474,22 +521,6 @@ Resources:
             Condition:
               StringEquals:
                 aws:ResourceTag/app: my-test-app
-          - Sid: TagGroup
-            Effect: Allow
-            Action: autoscaling:CreateOrUpdateTags
-            Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
-            Condition:
-              StringEqualsIfExists:
-                aws:RequestTag/app: my-test-app
-          - Sid: UntagGroup
-            Effect: Allow
-            Action: autoscaling:DeleteTags
-            Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
-            Condition:
-              ForAllValues:StringNotEquals:
-                aws:TagKeys: app
-              "Null":
-                aws:TagKeys: "false"
           - Sid: PassInstanceRole
             Effect: Allow
             Action: iam:PassRole

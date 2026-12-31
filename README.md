@@ -37,8 +37,10 @@ flowchart TD
    sign in to AWS.
 4. The **deploy job** checks the binary's SHA-256 checksum. CDK uploads that
    exact file to S3 and updates the stack.
-5. The job checks the file in S3, the instance, the load balancer target and the
-   live site. The site must return the commit that was deployed.
+5. The job checks the file in S3 and waits for the new instance. The load
+   balancer's healthy target must be that exact instance, so a leftover from an
+   earlier deploy can't pass the check. The live site must then return the commit
+   that was deployed.
 
 Every deployed commit gets a new instance in a new auto scaling group. The old
 one is removed after the new one is healthy. If the new one fails,
@@ -68,8 +70,9 @@ The next deploy needs no setup.
 | `templates/` | CloudFormation templates |
 | `deployment-metadata/current.json` | The last good binary, and any waiting to be deleted |
 
-The old binary is deleted only after the new one passes every check. If anything
-fails first, both are kept. The record is in S3, so it survives the teardown.
+The old binary is deleted only after the new one passes every check. The instance
+is checked again just before that, in case Spot replaced it. If anything fails
+first, both are kept. The record is in S3, so it survives the teardown.
 
 **Nothing expires by age.** AWS can replace a Spot instance at any time, and the
 new one downloads the same binary. An expiry rule could delete it while the app
@@ -81,6 +84,8 @@ is still running.
   there, and the failed one is deleted after the next good deploy.
 - **"The deploy succeeded and is live, but cleanup did not finish".** The next
   deploy tries again. To retry now, re-run the failed job.
+- **"The deployment changed after it was verified".** Spot probably replaced the
+  instance. Nothing was deleted. The next deploy cleans up.
 - **"deployment-metadata/current.json is malformed".** The deploy continues with
   a new record. It lists the binaries it no longer recognizes and keeps them.
   Delete those by hand, after checking that none is the current one.

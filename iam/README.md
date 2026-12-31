@@ -84,8 +84,13 @@ None of them can create or change IAM policies.
 - **Instances:** `t9g.nano`, with IMDSv2, from an AMI that Amazon publishes, in
   the subnets you chose.
 - **Auto Scaling groups:** named `my-test-app-*`, with at most one instance each,
-  a numbered launch template version, and this app's target group. A deploy
-  briefly has two groups, so the limit is per group.
+  a numbered launch template version, and this app's target group. Classic Load
+  Balancers are blocked. A deploy briefly has two groups, so the limit is per
+  group.
+- **Changing a group:** only if it already has the tag `app=my-test-app`. That
+  tag can't be changed or removed. A group may shrink to zero without naming a
+  template, but can't switch to `$Latest`, another subnet or another instance
+  type while doing so.
 - **Security groups and launch templates:** only those created with the tag
   `app=my-test-app`. The role can't tag existing resources to gain control of
   them, or change or remove that tag from its own EC2 resources.
@@ -113,6 +118,14 @@ With `$Latest`, someone could change the template afterwards and skip the check.
 - **Launching outside Auto Scaling.** The role needs `ec2:RunInstances` for
   Auto Scaling's check. AWS documents no reliable way to tell the two apart. A
   direct launch would face the same instance, network and AMI limits.
+- **Tagging a new group.** Creating a tagged group
+  [also needs `CreateOrUpdateTags`](https://docs.aws.amazon.com/service-authorization/latest/reference/list_autoscaling.html),
+  and IAM can't tell a new group from an existing one with no `app` tag. So the
+  role could claim an untagged group, but only one named
+  `my-test-app-GroupASG…`, which is what CloudFormation calls this stack's group.
+  It can never claim a group that has a different `app` tag.
+- **Other settings while shrinking a group.** IAM has no condition for settings
+  such as health checks or cooldowns, so they could change in the same request.
 - **The number of groups.** IAM can limit a group's size, but not how many exist.
 - **Which target group a listener uses.** IAM checks the listener and load
   balancer, not the listener's target.
@@ -121,6 +134,15 @@ With `$Latest`, someone could change the template afterwards and skip the check.
 
 If a deploy fails with `AccessDenied`, the CloudFormation event names the missing
 action. Add it to the narrowest matching statement in `setup.yaml`.
+
+Two rules depend on behavior that AWS doesn't document, so watch them on the
+first deploy and teardown:
+
+- `TagNewGroup` expects a new group to have no `app` tag yet, or the right one.
+- `EmptyGroup` expects a request that names no launch template to leave
+  `autoscaling:LaunchTemplateVersionSpecified` out. If AWS sends `false`
+  instead, the teardown fails. In that case, delete the group yourself, then run
+  **Destroy** again.
 
 ## Removing everything
 

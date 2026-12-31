@@ -76,6 +76,11 @@ test('rejects a version that could inject shell', () => {
   assert.throws(() => synth('x; rm -rf /'), /Invalid version/);
 });
 
+test('the group\'s generated name matches the one iam/setup.yaml allows to be tagged', () => {
+  const [logicalId] = Object.keys(synth().findResources('AWS::AutoScaling::AutoScalingGroup'));
+  assert.match(logicalId!, /^GroupASG/);
+});
+
 test('the group uses a numbered launch template version', () => {
   synth().hasResourceProperties('AWS::AutoScaling::AutoScalingGroup', {
     LaunchTemplate: { Version: { 'Fn::GetAtt': [Match.stringLikeRegexp('^LaunchTemplate'), 'LatestVersionNumber'] } },

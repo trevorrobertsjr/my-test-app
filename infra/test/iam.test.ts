@@ -150,6 +150,9 @@ test('a new group is limited to one instance and this app\'s settings', () => {
   assert.ok(!create({ 'autoscaling:TargetGroupARNs': [targetGroup('other')] }));
   assert.ok(!create({ 'autoscaling:InstanceTypes': ['m9g.large'] }));
   assert.ok(!create({ 'autoscaling:TargetCapacityTypes': ['on-demand'] }));
+  assert.ok(!create({ 'autoscaling:LoadBalancerNames': ['classic'] }));
+  assert.ok(!create({ 'autoscaling:TrafficSourceIdentifiers': ['classic'] }));
+  assert.ok(!create({ 'autoscaling:TrafficSourceIdentifiers': [targetGroup('other')] }));
   assert.ok(!create({ 'aws:RequestTag/app': 'other' }));
   assert.ok(!create({}, 'other-group'));
 });
@@ -255,4 +258,64 @@ test('the asset bucket never expires or versions binaries, and stays private', (
   assert.equal(Properties.LifecycleConfiguration, undefined);
   assert.equal(Properties.VersioningConfiguration, undefined);
   assert.ok(Object.values(Properties.PublicAccessBlockConfiguration).every((value) => value === true));
+});
+
+const ownGroup = group('my-test-app-GroupASG3C6DFE3B-old');
+const nextGroup = group('my-test-app-GroupASG3C6DFE3B-new');
+const tagGroup = (resource: string, request: Request) =>
+  allowed(CFN, 'autoscaling:CreateOrUpdateTags', resource, request);
+
+test('a deploy can create and tag a second group while the first one runs', () => {
+  for (const resource of [ownGroup, nextGroup]) {
+    assert.ok(allowed(CFN, 'autoscaling:CreateAutoScalingGroup', resource, newGroup));
+    // AWS doesn't say whether a new group already shows its tags here, so allow both.
+    assert.ok(tagGroup(resource, { ...tagged, 'aws:TagKeys': ['app'] }));
+    assert.ok(tagGroup(resource, { ...tagged, ...ours, 'aws:TagKeys': ['app'] }));
+  }
+  assert.ok(allowed(CFN, 'autoscaling:DeleteAutoScalingGroup', ownGroup, ours));
+});
+
+test('an owned group can get other tags, but keeps its ownership tag', () => {
+  assert.ok(tagGroup(ownGroup, { ...ours, 'aws:RequestTag/Name': 'demo', 'aws:TagKeys': ['Name'] }));
+  assert.ok(!tagGroup(ownGroup, { ...ours, 'aws:RequestTag/app': 'other' }));
+});
+
+test('a group that belongs to something else cannot be claimed or changed', () => {
+  const others = { 'aws:ResourceTag/app': 'other' };
+  for (const resource of [ownGroup, group('my-test-app-other')]) {
+    assert.ok(!tagGroup(resource, { ...others, ...tagged }));
+    assert.ok(!tagGroup(resource, { ...others, 'aws:RequestTag/Name': 'demo' }));
+    assert.ok(!allowed(CFN, 'autoscaling:DeleteTags', resource, { ...others, 'aws:TagKeys': ['Name'] }));
+    for (const action of ['UpdateAutoScalingGroup', 'DeleteAutoScalingGroup', 'SuspendProcesses']) {
+      assert.ok(!allowed(CFN, `autoscaling:${action}`, resource, { ...others, 'autoscaling:MaxSize': '0' }), action);
+    }
+  }
+});
+
+test('a group without an app tag cannot be claimed, unless it has this stack\'s generated name', () => {
+  assert.ok(!tagGroup(group('my-test-app-other'), tagged));
+  assert.ok(!tagGroup(group('other'), tagged));
+  assert.ok(!tagGroup(ownGroup, { 'aws:RequestTag/Name': 'demo' }));
+  // Known limit: IAM sees this exactly as it sees a new group. See iam/README.md.
+  assert.ok(tagGroup(ownGroup, tagged));
+});
+
+test('shrinking a group to zero cannot change its other settings', () => {
+  const empty = (request: Request) => allowed(CFN, 'autoscaling:UpdateAutoScalingGroup', ownGroup,
+    { ...ours, 'autoscaling:MinSize': '0', 'autoscaling:MaxSize': '0', ...request });
+  assert.ok(empty({}));
+  assert.ok(empty({ 'autoscaling:LaunchTemplateVersionSpecified': 'true', 'autoscaling:VPCZoneIdentifiers': SUBNETS }));
+  assert.ok(!empty({ 'autoscaling:LaunchTemplateVersionSpecified': 'false' }));
+  assert.ok(!empty({ 'autoscaling:VPCZoneIdentifiers': ['subnet-other'] }));
+  assert.ok(!empty({ 'autoscaling:VPCZoneIdentifiers': ['subnet-a', 'subnet-other'] }));
+  assert.ok(!empty({ 'autoscaling:LaunchConfigurationName': 'old' }));
+  assert.ok(!empty({ 'autoscaling:InstanceTypes': ['m9g.large'] }));
+  assert.ok(!empty({ 'autoscaling:TargetCapacityTypes': ['on-demand'] }));
+});
+
+test('no role can attach a load balancer or target group to an existing group', () => {
+  for (const role of [GITHUB, CFN]) {
+    const actions = statements(role).flatMap((statement) => list(statement.Action));
+    assert.deepEqual(actions.filter((action) => /^autoscaling:(Attach|Detach)/.test(action)), []);
+  }
 });

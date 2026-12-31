@@ -34,6 +34,24 @@ behaves, so the last column says what to confirm in a real account.
 | 23 | More than one instance per group | Yes | IAM policy simulator |
 | 24 | Deleting unrelated S3 objects | Yes | IAM policy simulator |
 
+## Added after the second review
+
+| Scenario | Offline | In AWS |
+|---|---|---|
+| Tag a new group, or an owned one | Yes | The first deploy. Its group must have the `app` tag |
+| Claim, change or delete another app's group | Yes | IAM policy simulator |
+| Claim an untagged group | Yes, with one [known limit](../iam/README.md#what-iam-cant-enforce-here) | - |
+| Change or remove the `app` tag | Yes | IAM policy simulator |
+| Shrink a group to zero | Yes | **Destroy**. The most important one to watch |
+| Change the template, subnet or instance type while shrinking | Yes | IAM policy simulator |
+| Use a Classic Load Balancer or another target group | Yes | IAM policy simulator |
+| Two groups of one instance during a deploy | Yes | Deploy a change, and watch the groups |
+| Healthy target is a different instance, or there are several | Yes | - |
+| Old target is still draining | Yes | Deploy a change |
+| Instance or target ID is missing or invalid | Yes | - |
+| Target takes time to become healthy, or never does | Yes | The first deploy |
+| Spot replaces the instance during or after the check | Yes | Terminate the instance while the job waits |
+
 ## After the first setup
 
 Try these in order: 1, 3, 2, 16, 21, 18, 19, 20. Watch 18 closely, because

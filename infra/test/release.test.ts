@@ -16,14 +16,20 @@ class FakeAws implements Context {
   bucket = 'assets';
   objects = new Map<string, string>();
   stack: { status: string; key: string; sha256: string } | undefined;
-  groups: { name: string; key: string; state: string }[] = [];
-  target = 'healthy';
+  groups: { name: string; key: string; state: string; ids: (string | undefined)[] }[] = [];
+  targets: { id: string | undefined; state: string }[] = [];
+  /** Runs on each retry, to change the account while `verify` waits. */
+  onSleep = () => {};
   fail = new Set<string>();
   logs: string[] = [];
   sleeps = 0;
 
   log = (message: string) => void this.logs.push(message);
-  sleep = async () => void this.sleeps++;
+  sleep = async () => {
+    this.sleeps++;
+    this.onSleep();
+  };
+  private launched = 0;
 
   aws = (args: string[]): string => {
     const command = args[1]!;
@@ -66,11 +72,16 @@ class FakeAws implements Context {
           return {
             AutoScalingGroupName: group.name,
             LaunchTemplate,
-            Instances: [{ LifecycleState: group.state, HealthStatus: 'Healthy', LaunchTemplate }],
+            Instances: group.ids.map((InstanceId) =>
+              ({ InstanceId, LifecycleState: group.state, HealthStatus: 'Healthy', LaunchTemplate })),
           };
         }) });
       case 'describe-target-health':
-        return JSON.stringify({ TargetHealthDescriptions: [{ TargetHealth: { State: this.target } }] });
+        return JSON.stringify({ TargetHealthDescriptions: this.targets.map(({ id, state }) => ({
+          Target: { Id: id, Port: 8080 },
+          HealthCheckPort: '8080',
+          TargetHealth: { State: state },
+        })) });
       case 'describe-launch-template-versions': {
         const userData = `aws s3 cp s3://assets/${option('--launch-template-id')} /usr/local/bin/my-test-app`;
         return JSON.stringify({ LaunchTemplateVersions: [
@@ -96,12 +107,22 @@ class FakeAws implements Context {
     this.objects.set(key, content);
     this.objects.set(`templates/${hash(content)}.json`, '{}');
     this.stack = { status: 'UPDATE_COMPLETE', key, sha256: hash(content) };
-    this.groups = [{ name: `my-test-app-${key.slice(9, 15)}`, key, state: 'InService' }];
+    this.groups = [{ name: `my-test-app-${key.slice(9, 15)}`, key, state: 'InService', ids: [] }];
+    this.launchInstance();
+  }
+
+  /** Starts an instance, as a deploy or a Spot replacement does. */
+  launchInstance(state = 'healthy'): string {
+    const id = `i-${String(++this.launched).padStart(17, '0')}`;
+    this.groups.at(-1)!.ids = [id];
+    this.targets = [{ id, state }];
+    return id;
   }
 
   destroy() {
     this.stack = undefined;
     this.groups = [];
+    this.targets = [];
   }
 }
 
@@ -177,9 +198,9 @@ test('an instance or target that stays unhealthy fails verification', async () =
   await deploy('app A');
   record(aws, B);
   aws.cdkDeploy('app B');
-  aws.target = 'unhealthy';
+  aws.targets[0]!.state = 'unhealthy';
   await assert.rejects(verify(aws, hash('app B')), /did not become healthy/);
-  aws.target = 'healthy';
+  aws.targets[0]!.state = 'healthy';
   aws.groups[0]!.state = 'Pending';
   await assert.rejects(verify(aws, hash('app B')), /did not become healthy/);
   assert.ok(aws.binaries.includes(A));
@@ -276,4 +297,111 @@ test('only a well-formed key is accepted from the template', () => {
   for (const bad of ['templates/x', '', { Ref: 'X' }, `x${A}`]) {
     assert.throws(() => keyFromTemplate(template(bad)));
   }
+});
+
+const STALE = 'i-0aaaaaaaaaaaaaaaa';
+
+/** App A is live and recorded. App B has been deployed, but not verified. */
+async function deployedB() {
+  await deploy('app A');
+  record(aws, B);
+  aws.cdkDeploy('app B');
+  aws.sleeps = 0;
+  return aws.targets[0]!;
+}
+
+async function assertNotVerified(message: RegExp) {
+  await assert.rejects(verify(aws, hash('app B')), message);
+  assert.throws(() => cleanup(aws, 'c'), message);
+  assert.deepEqual(aws.binaries, [A, B].sort());
+  assert.equal(aws.record.current.key, A);
+}
+
+test('the current instance passes when it is the healthy target', async () => {
+  await deployedB();
+  await verify(aws, hash('app B'));
+  assert.equal(aws.sleeps, 0);
+});
+
+test('an unrelated healthy target cannot stand in for the current instance', async () => {
+  await deployedB();
+  aws.targets = [{ id: STALE, state: 'healthy' }];
+  await assertNotVerified(/has no target for i-/);
+});
+
+test('a healthy stale target cannot hide an unhealthy current one', async () => {
+  const current = await deployedB();
+  current.state = 'unhealthy';
+  aws.targets.push({ id: STALE, state: 'healthy' });
+  await assertNotVerified(new RegExp(`reports ${current.id} as unhealthy`));
+  assert.equal(aws.sleeps, 29); // the full wait, then failure
+});
+
+test('an old target that is draining does not matter', async () => {
+  await deployedB();
+  aws.targets.push({ id: STALE, state: 'draining' });
+  await verify(aws, hash('app B'));
+});
+
+test('extra healthy targets are reported as ambiguous', async () => {
+  await deployedB();
+  aws.targets.push({ id: STALE, state: 'healthy' }, { id: 'i-0bbbbbbbbbbbbbbbb', state: 'healthy' });
+  await assertNotVerified(/Other targets are also healthy: i-0a+, i-0b+/);
+});
+
+for (const id of [undefined, '', 'i-', '10.0.0.1']) {
+  test(`an invalid ID (${JSON.stringify(id)}) fails at once and deletes nothing`, async () => {
+    await deployedB();
+    const [instance] = aws.groups[0]!.ids;
+    aws.groups[0]!.ids = [id];
+    await assertNotVerified(/Auto Scaling returned a missing or invalid instance ID/);
+    aws.groups[0]!.ids = [instance];
+    aws.targets = [{ id, state: 'healthy' }];
+    await assertNotVerified(/The load balancer returned a missing or invalid instance ID/);
+    assert.equal(aws.sleeps, 0);
+  });
+}
+
+test('a group with no instance, or two, is not verified', async () => {
+  const current = await deployedB();
+  aws.groups[0]!.ids = [];
+  await assertNotVerified(/found 0: none/);
+  aws.groups[0]!.ids = [current.id, STALE];
+  await assertNotVerified(/found 2/);
+});
+
+test('a target that becomes healthy while waiting is accepted', async () => {
+  const current = await deployedB();
+  current.state = 'initial';
+  aws.onSleep = () => { if (aws.sleeps === 3) current.state = 'healthy'; };
+  await verify(aws, hash('app B'));
+  assert.equal(aws.sleeps, 3);
+});
+
+test('a Spot replacement during verification is followed to the new instance', async () => {
+  const old = await deployedB();
+  old.state = 'draining';
+  aws.onSleep = () => {
+    if (aws.sleeps === 1) {
+      aws.launchInstance('initial');
+      aws.targets.push(old);
+    }
+    if (aws.sleeps === 2) aws.targets[0]!.state = 'healthy';
+  };
+  await verify(aws, hash('app B'));
+  assert.equal(aws.sleeps, 2);
+  assert.notEqual(aws.groups[0]!.ids[0], old.id);
+});
+
+test('a Spot replacement after verification stops cleanup until it is healthy', async () => {
+  await deployedB();
+  await verify(aws, hash('app B'));
+  aws.launchInstance('initial');
+  assert.throws(() => cleanup(aws, 'c'), /changed after it was verified. Nothing was deleted/);
+  assert.deepEqual(aws.binaries, [A, B].sort());
+  assert.equal(aws.record.current.key, A);
+
+  aws.targets[0]!.state = 'healthy';
+  cleanup(aws, 'c');
+  assert.deepEqual(aws.binaries, [B]);
 });
