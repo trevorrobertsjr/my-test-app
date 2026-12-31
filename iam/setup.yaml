@@ -1,0 +1,365 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  One-time setup for my-test-app, run by hand. Creates the roles GitHub Actions
+  deploys with, plus the certificate and asset bucket that outlive each deploy.
+
+Parameters:
+  HostedZoneId:
+    Type: AWS::Route53::HostedZone::Id
+    Description: Route 53 hosted zone that contains DomainName.
+  DomainName:
+    Type: String
+    Default: hello.vmtrooper.com
+  GitHubSubject:
+    Type: String
+    # The numbers are GitHub's permanent owner and repository IDs.
+    Default: repo:trevorrobertsjr@5865424/my-test-app@1519581086:ref:refs/heads/main
+    Description: The only GitHub Actions identity that may deploy.
+
+Resources:
+  # Who: GitHub Actions, on main in this repository only.
+  # Can: upload the app and start CloudFormation on the my-test-app stack.
+  GitHubRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: my-test-app-github
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !Sub arn:aws:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: !Ref GitHubSubject
+      Policies:
+        - PolicyName: deploy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ManageThisStackOnly
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DeleteStack
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:DescribeEvents
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:DescribeStacks
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:GetTemplate
+                  - cloudformation:RollbackStack
+                Resource: !Sub arn:aws:cloudformation:us-east-1:${AWS::AccountId}:stack/my-test-app/*
+              - Sid: HandOverToTheCloudFormationRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CloudFormationRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              - Sid: FindAssetBucket
+                Effect: Allow
+                Action:
+                  - s3:GetBucketLocation
+                  - s3:GetEncryptionConfiguration
+                  - s3:ListBucket
+                Resource: !GetAtt AssetBucket.Arn
+              - Sid: UploadAssets
+                Effect: Allow
+                Action:
+                  - s3:AbortMultipartUpload
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub ${AssetBucket.Arn}/*
+              - Sid: FindDefaultVpc
+                Effect: Allow
+                Action:
+                  - ec2:DescribeRouteTables
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeVpcs
+                  - ec2:DescribeVpnGateways
+                Resource: "*"
+              - Sid: ReadDeployInputs
+                Effect: Allow
+                Action: ssm:GetParameters
+                Resource:
+                  - arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/*
+                  - !Sub arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/my-test-app/*
+
+  # Who: CloudFormation, while it deploys or destroys the stack.
+  # Can: manage this app's resources. It cannot create or change IAM policies.
+  CloudFormationRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: my-test-app-cloudformation
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: network-and-compute
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # EC2 and Auto Scaling have no per-resource control for these reads.
+              - Sid: ReadOnly
+                Effect: Allow
+                Action:
+                  - autoscaling:Describe*
+                  - ec2:Describe*
+                  - ec2:GetSecurityGroupsForVpc
+                  - ec2:ValidateSecurityGroupQuotasForInterface
+                  - elasticloadbalancing:Describe*
+                Resource: "*"
+              - Sid: CreateSecurityGroupsAndTemplates
+                Effect: Allow
+                Action:
+                  - ec2:CreateLaunchTemplate
+                  - ec2:CreateSecurityGroup
+                Resource:
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:launch-template/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group/*
+                Condition:
+                  StringEquals:
+                    aws:RequestTag/app: my-test-app
+              - Sid: CreateSecurityGroupsInVpc
+                Effect: Allow
+                Action: ec2:CreateSecurityGroup
+                Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:vpc/*
+              # Tags only while creating something, so nobody else's resource
+              # can be tagged into this role's reach.
+              - Sid: TagOnCreate
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:*/*
+                Condition:
+                  StringEquals:
+                    ec2:CreateAction:
+                      - CreateLaunchTemplate
+                      - CreateSecurityGroup
+                      - RunInstances
+              - Sid: ChangeOwnSecurityGroupsAndTemplates
+                Effect: Allow
+                Action:
+                  - ec2:AuthorizeSecurityGroupEgress
+                  - ec2:AuthorizeSecurityGroupIngress
+                  - ec2:CreateLaunchTemplateVersion
+                  - ec2:CreateTags
+                  - ec2:DeleteLaunchTemplate
+                  - ec2:DeleteSecurityGroup
+                  - ec2:DeleteTags
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:UpdateSecurityGroupRuleDescriptionsEgress
+                  - ec2:UpdateSecurityGroupRuleDescriptionsIngress
+                Resource:
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:launch-template/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/app: my-test-app
+              # Rules carry no tags. The group they belong to is checked above.
+              - Sid: SecurityGroupRules
+                Effect: Allow
+                Action:
+                  - ec2:AuthorizeSecurityGroupEgress
+                  - ec2:AuthorizeSecurityGroupIngress
+                  - ec2:RevokeSecurityGroupEgress
+                  - ec2:RevokeSecurityGroupIngress
+                  - ec2:UpdateSecurityGroupRuleDescriptionsEgress
+                  - ec2:UpdateSecurityGroupRuleDescriptionsIngress
+                Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group-rule/*
+              - Sid: LaunchOnlyThisInstanceType
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:instance/*
+                Condition:
+                  StringEquals:
+                    ec2:InstanceType: t9g.nano
+              - Sid: LaunchDependencies
+                Effect: Allow
+                Action: ec2:RunInstances
+                Resource:
+                  - arn:aws:ec2:us-east-1::image/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:launch-template/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:network-interface/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:spot-instances-request/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:subnet/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:volume/*
+              - Sid: AutoScalingGroup
+                Effect: Allow
+                Action:
+                  - autoscaling:AttachLoadBalancerTargetGroups
+                  - autoscaling:AttachTrafficSources
+                  - autoscaling:CreateAutoScalingGroup
+                  - autoscaling:CreateOrUpdateTags
+                  - autoscaling:DeleteAutoScalingGroup
+                  - autoscaling:DeleteTags
+                  - autoscaling:DetachLoadBalancerTargetGroups
+                  - autoscaling:DetachTrafficSources
+                  - autoscaling:ResumeProcesses
+                  - autoscaling:SetDesiredCapacity
+                  - autoscaling:SuspendProcesses
+                  - autoscaling:TerminateInstanceInAutoScalingGroup
+                  - autoscaling:UpdateAutoScalingGroup
+                Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+              - Sid: PassInstanceRole
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt InstanceRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: ec2.amazonaws.com
+              # AWS's own fixed roles, needed once per account if missing.
+              - Sid: ServiceLinkedRoles
+                Effect: Allow
+                Action: iam:CreateServiceLinkedRole
+                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/aws-service-role/*
+                Condition:
+                  StringEquals:
+                    iam:AWSServiceName:
+                      - autoscaling.amazonaws.com
+                      - elasticloadbalancing.amazonaws.com
+                      - spot.amazonaws.com
+        - PolicyName: load-balancer-and-dns
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: LoadBalancer
+                Effect: Allow
+                Action:
+                  - elasticloadbalancing:AddTags
+                  - elasticloadbalancing:CreateListener
+                  - elasticloadbalancing:CreateLoadBalancer
+                  - elasticloadbalancing:CreateTargetGroup
+                  - elasticloadbalancing:DeleteListener
+                  - elasticloadbalancing:DeleteLoadBalancer
+                  - elasticloadbalancing:DeleteTargetGroup
+                  - elasticloadbalancing:DeregisterTargets
+                  - elasticloadbalancing:ModifyListener
+                  - elasticloadbalancing:ModifyListenerAttributes
+                  - elasticloadbalancing:ModifyLoadBalancerAttributes
+                  - elasticloadbalancing:ModifyTargetGroup
+                  - elasticloadbalancing:ModifyTargetGroupAttributes
+                  - elasticloadbalancing:RegisterTargets
+                  - elasticloadbalancing:RemoveTags
+                  - elasticloadbalancing:SetIpAddressType
+                  - elasticloadbalancing:SetSecurityGroups
+                  - elasticloadbalancing:SetSubnets
+                Resource:
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:listener/app/my-test-app/*
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:loadbalancer/app/my-test-app/*
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:targetgroup/my-test-app/*
+              - Sid: OneDnsRecord
+                Effect: Allow
+                Action: route53:ChangeResourceRecordSets
+                Resource: !Sub arn:aws:route53:::hostedzone/${HostedZoneId}
+                Condition:
+                  ForAllValues:StringEquals:
+                    route53:ChangeResourceRecordSetsNormalizedRecordNames: !Ref DomainName
+                    route53:ChangeResourceRecordSetsRecordTypes: A
+              - Sid: ReadDnsZone
+                Effect: Allow
+                Action:
+                  - route53:GetHostedZone
+                  - route53:ListResourceRecordSets
+                Resource: !Sub arn:aws:route53:::hostedzone/${HostedZoneId}
+              - Sid: WaitForDnsChange
+                Effect: Allow
+                Action: route53:GetChange
+                Resource: arn:aws:route53:::change/*
+              - Sid: ListZones
+                Effect: Allow
+                Action: route53:ListHostedZones
+                Resource: "*"
+              - Sid: ReadDeployInputs
+                Effect: Allow
+                Action: ssm:GetParameters
+                Resource:
+                  - arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/*
+                  - !Sub arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/my-test-app/*
+
+  # Who: the EC2 instance.
+  # Can: download the app, and accept Session Manager connections.
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: my-test-app-instance
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ec2.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: run
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: DownloadApp
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub ${AssetBucket.Arn}/*
+              - Sid: SessionManager
+                Effect: Allow
+                Action:
+                  - ssm:UpdateInstanceInformation
+                  - ssmmessages:CreateControlChannel
+                  - ssmmessages:CreateDataChannel
+                  - ssmmessages:OpenControlChannel
+                  - ssmmessages:OpenDataChannel
+                Resource: "*"
+
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      InstanceProfileName: my-test-app-instance
+      Roles:
+        - !Ref InstanceRole
+
+  AssetBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub my-test-app-assets-${AWS::AccountId}-us-east-1
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  Certificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !Ref DomainName
+      ValidationMethod: DNS
+      DomainValidationOptions:
+        - DomainName: !Ref DomainName
+          HostedZoneId: !Ref HostedZoneId
+
+  CertificateArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /my-test-app/certificate-arn
+      Type: String
+      Value: !Ref Certificate
+
+  HostedZoneIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: /my-test-app/hosted-zone-id
+      Type: String
+      Value: !Ref HostedZoneId
+
+Outputs:
+  GitHubRoleArn:
+    Description: Save this as the AWS_DEPLOY_ROLE_ARN secret in GitHub.
+    Value: !GetAtt GitHubRole.Arn

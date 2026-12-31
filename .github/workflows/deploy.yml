@@ -1,0 +1,64 @@
+name: Deploy
+
+# Merges deploy only while the repository variable DEPLOY_ON_MERGE is "true".
+# "Run workflow" deploys at any time.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+# Shared with destroy.yml, so the two never run at once.
+concurrency:
+  group: my-test-app-environment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.DEPLOY_ON_MERGE == 'true')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Static linking, because Amazon Linux has an older glibc than the runner.
+      - name: Build the ARM binary
+        working-directory: app
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-unknown-linux-musl
+          cargo build --release --locked --target aarch64-unknown-linux-musl
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - run: npm ci
+        working-directory: infra
+
+      - id: aws
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+
+      - name: Deploy
+        working-directory: infra
+        env:
+          APP_VERSION: ${{ github.sha }}
+          CDK_DISABLE_CLI_TELEMETRY: "true"
+          ACCOUNT_ID: ${{ steps.aws.outputs.aws-account-id }}
+        run: |
+          npx cdk deploy --require-approval never \
+            --role-arn "arn:aws:iam::${ACCOUNT_ID}:role/my-test-app-cloudformation"
+
+      - name: Check the live site
+        run: |
+          curl -fsS --retry 20 --retry-delay 15 --retry-all-errors https://hello.vmtrooper.com/ | tee response.txt
+          grep -q "$GITHUB_SHA" response.txt
