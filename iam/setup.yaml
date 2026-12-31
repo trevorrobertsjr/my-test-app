@@ -7,6 +7,12 @@ Parameters:
   HostedZoneId:
     Type: AWS::Route53::HostedZone::Id
     Description: Route 53 hosted zone that contains DomainName.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: The account's default VPC in us-east-1.
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: The subnets of VpcId that the app may use.
   DomainName:
     Type: String
     Default: hello.vmtrooper.com
@@ -18,7 +24,8 @@ Parameters:
 
 Resources:
   # Who: GitHub Actions, on main in this repository only.
-  # Can: upload the app and start CloudFormation on the my-test-app stack.
+  # Can: upload the app, run CloudFormation on the my-test-app stack, check the
+  # result, and delete superseded binaries.
   GitHubRole:
     Type: AWS::IAM::Role
     Properties:
@@ -68,34 +75,57 @@ Resources:
                   - s3:GetEncryptionConfiguration
                   - s3:ListBucket
                 Resource: !GetAtt AssetBucket.Arn
-              - Sid: UploadAssets
+              - Sid: PublishAssets
                 Effect: Allow
                 Action:
                   - s3:AbortMultipartUpload
                   - s3:GetObject
                   - s3:PutObject
-                Resource: !Sub ${AssetBucket.Arn}/*
-              - Sid: FindDefaultVpc
+                Resource:
+                  - !Sub ${AssetBucket.Arn}/binaries/*
+                  - !Sub ${AssetBucket.Arn}/templates/*
+              - Sid: DeleteSupersededBinaries
+                Effect: Allow
+                Action: s3:DeleteObject
+                Resource: !Sub ${AssetBucket.Arn}/binaries/*
+              - Sid: DeploymentRecord
                 Effect: Allow
                 Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                Resource: !Sub ${AssetBucket.Arn}/deployment-metadata/current.json
+              # AWS has no per-resource control for these reads.
+              - Sid: FindVpcAndCheckHealth
+                Effect: Allow
+                Action:
+                  - autoscaling:DescribeAutoScalingGroups
+                  - ec2:DescribeLaunchTemplateVersions
                   - ec2:DescribeRouteTables
                   - ec2:DescribeSubnets
                   - ec2:DescribeVpcs
                   - ec2:DescribeVpnGateways
+                  - elasticloadbalancing:DescribeTargetHealth
                 Resource: "*"
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: us-east-1
               - Sid: ReadDeployInputs
                 Effect: Allow
                 Action: ssm:GetParameters
                 Resource:
-                  - arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/*
-                  - !Sub arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/my-test-app/*
+                  - arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-arm64
+                  - !Sub arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/my-test-app/certificate-arn
+                  - !Sub arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/my-test-app/hosted-zone-id
 
   # Who: CloudFormation, while it deploys or destroys the stack.
   # Can: manage this app's resources. It cannot create or change IAM policies.
+  # iam/README.md explains the limits that IAM cannot enforce.
   CloudFormationRole:
     Type: AWS::IAM::Role
     Properties:
       RoleName: my-test-app-cloudformation
+      ManagedPolicyArns:
+        - !Ref ComputePolicy
       AssumeRolePolicyDocument:
         Version: "2012-10-17"
         Statement:
@@ -104,21 +134,69 @@ Resources:
               Service: cloudformation.amazonaws.com
             Action: sts:AssumeRole
       Policies:
-        - PolicyName: network-and-compute
+        - PolicyName: read
           PolicyDocument:
             Version: "2012-10-17"
             Statement:
-              # EC2 and Auto Scaling have no per-resource control for these reads.
+              # AWS has no per-resource control for these reads.
               - Sid: ReadOnly
                 Effect: Allow
                 Action:
-                  - autoscaling:Describe*
-                  - ec2:Describe*
-                  - ec2:GetSecurityGroupsForVpc
-                  - ec2:ValidateSecurityGroupQuotasForInterface
-                  - elasticloadbalancing:Describe*
+                  - autoscaling:DescribeAutoScalingGroups
+                  - autoscaling:DescribeAutoScalingInstances
+                  - autoscaling:DescribeInstanceRefreshes
+                  - autoscaling:DescribeLifecycleHooks
+                  - autoscaling:DescribeLoadBalancerTargetGroups
+                  - autoscaling:DescribeLoadBalancers
+                  - autoscaling:DescribeNotificationConfigurations
+                  - autoscaling:DescribePolicies
+                  - autoscaling:DescribeScalingActivities
+                  - autoscaling:DescribeTags
+                  - autoscaling:DescribeTrafficSources
+                  - autoscaling:DescribeWarmPool
+                  - ec2:DescribeAccountAttributes
+                  - ec2:DescribeAddresses
+                  - ec2:DescribeAvailabilityZones
+                  - ec2:DescribeCoipPools
+                  - ec2:DescribeImages
+                  - ec2:DescribeInstanceTypeOfferings
+                  - ec2:DescribeInstanceTypes
+                  - ec2:DescribeInstances
+                  - ec2:DescribeInternetGateways
+                  - ec2:DescribeIpamPools
+                  - ec2:DescribeLaunchTemplateVersions
+                  - ec2:DescribeLaunchTemplates
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeSecurityGroupRules
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeVpcs
+                  - elasticloadbalancing:DescribeCapacityReservation
+                  - elasticloadbalancing:DescribeListenerAttributes
+                  - elasticloadbalancing:DescribeListeners
+                  - elasticloadbalancing:DescribeLoadBalancerAttributes
+                  - elasticloadbalancing:DescribeLoadBalancers
+                  - elasticloadbalancing:DescribeTags
+                  - elasticloadbalancing:DescribeTargetGroupAttributes
+                  - elasticloadbalancing:DescribeTargetGroups
+                  - elasticloadbalancing:DescribeTargetHealth
                 Resource: "*"
-              - Sid: CreateSecurityGroupsAndTemplates
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: us-east-1
+              - Sid: ReadDeployInputs
+                Effect: Allow
+                Action: ssm:GetParameters
+                Resource:
+                  - arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-6.1-arm64
+                  - !Sub arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/my-test-app/certificate-arn
+                  - !Sub arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/my-test-app/hosted-zone-id
+
+        - PolicyName: network
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: CreateTaggedGroupsAndTemplates
                 Effect: Allow
                 Action:
                   - ec2:CreateLaunchTemplate
@@ -129,10 +207,18 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:RequestTag/app: my-test-app
-              - Sid: CreateSecurityGroupsInVpc
+              - Sid: CreateSecurityGroupsInThisVpc
                 Effect: Allow
                 Action: ec2:CreateSecurityGroup
-                Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:vpc/*
+                Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:vpc/${VpcId}
+              - Sid: CheckSecurityGroupsForLoadBalancer
+                Effect: Allow
+                Action:
+                  - ec2:GetSecurityGroupsForVpc
+                  - ec2:ValidateSecurityGroupQuotasForInterface
+                Resource:
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:vpc/${VpcId}
               # Tags only while creating something, so nobody else's resource
               # can be tagged into this role's reach.
               - Sid: TagOnCreate
@@ -141,20 +227,19 @@ Resources:
                 Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:*/*
                 Condition:
                   StringEquals:
+                    aws:RequestTag/app: my-test-app
                     ec2:CreateAction:
                       - CreateLaunchTemplate
                       - CreateSecurityGroup
                       - RunInstances
-              - Sid: ChangeOwnSecurityGroupsAndTemplates
+              - Sid: ChangeOwnGroupsAndTemplates
                 Effect: Allow
                 Action:
                   - ec2:AuthorizeSecurityGroupEgress
                   - ec2:AuthorizeSecurityGroupIngress
                   - ec2:CreateLaunchTemplateVersion
-                  - ec2:CreateTags
                   - ec2:DeleteLaunchTemplate
                   - ec2:DeleteSecurityGroup
-                  - ec2:DeleteTags
                   - ec2:RevokeSecurityGroupEgress
                   - ec2:RevokeSecurityGroupIngress
                   - ec2:UpdateSecurityGroupRuleDescriptionsEgress
@@ -165,6 +250,31 @@ Resources:
                 Condition:
                   StringEquals:
                     aws:ResourceTag/app: my-test-app
+              # The ownership tag itself can be neither changed nor removed.
+              - Sid: RetagOwnResources
+                Effect: Allow
+                Action: ec2:CreateTags
+                Resource:
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:launch-template/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/app: my-test-app
+                  StringEqualsIfExists:
+                    aws:RequestTag/app: my-test-app
+              - Sid: UntagOwnResources
+                Effect: Allow
+                Action: ec2:DeleteTags
+                Resource:
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:launch-template/*
+                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group/*
+                Condition:
+                  StringEquals:
+                    aws:ResourceTag/app: my-test-app
+                  ForAllValues:StringNotEquals:
+                    aws:TagKeys: app
+                  "Null":
+                    aws:TagKeys: "false"
               # Rules carry no tags. The group they belong to is checked above.
               - Sid: SecurityGroupRules
                 Effect: Allow
@@ -176,59 +286,7 @@ Resources:
                   - ec2:UpdateSecurityGroupRuleDescriptionsEgress
                   - ec2:UpdateSecurityGroupRuleDescriptionsIngress
                 Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group-rule/*
-              - Sid: LaunchOnlyThisInstanceType
-                Effect: Allow
-                Action: ec2:RunInstances
-                Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:instance/*
-                Condition:
-                  StringEquals:
-                    ec2:InstanceType: t9g.nano
-              - Sid: LaunchDependencies
-                Effect: Allow
-                Action: ec2:RunInstances
-                Resource:
-                  - arn:aws:ec2:us-east-1::image/*
-                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:launch-template/*
-                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:network-interface/*
-                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group/*
-                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:spot-instances-request/*
-                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:subnet/*
-                  - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:volume/*
-              - Sid: AutoScalingGroup
-                Effect: Allow
-                Action:
-                  - autoscaling:AttachLoadBalancerTargetGroups
-                  - autoscaling:AttachTrafficSources
-                  - autoscaling:CreateAutoScalingGroup
-                  - autoscaling:CreateOrUpdateTags
-                  - autoscaling:DeleteAutoScalingGroup
-                  - autoscaling:DeleteTags
-                  - autoscaling:DetachLoadBalancerTargetGroups
-                  - autoscaling:DetachTrafficSources
-                  - autoscaling:ResumeProcesses
-                  - autoscaling:SetDesiredCapacity
-                  - autoscaling:SuspendProcesses
-                  - autoscaling:TerminateInstanceInAutoScalingGroup
-                  - autoscaling:UpdateAutoScalingGroup
-                Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
-              - Sid: PassInstanceRole
-                Effect: Allow
-                Action: iam:PassRole
-                Resource: !GetAtt InstanceRole.Arn
-                Condition:
-                  StringEquals:
-                    iam:PassedToService: ec2.amazonaws.com
-              # AWS's own fixed roles, needed once per account if missing.
-              - Sid: ServiceLinkedRoles
-                Effect: Allow
-                Action: iam:CreateServiceLinkedRole
-                Resource: !Sub arn:aws:iam::${AWS::AccountId}:role/aws-service-role/*
-                Condition:
-                  StringEquals:
-                    iam:AWSServiceName:
-                      - autoscaling.amazonaws.com
-                      - elasticloadbalancing.amazonaws.com
-                      - spot.amazonaws.com
+
         - PolicyName: load-balancer-and-dns
           PolicyDocument:
             Version: "2012-10-17"
@@ -236,21 +294,17 @@ Resources:
               - Sid: LoadBalancer
                 Effect: Allow
                 Action:
-                  - elasticloadbalancing:AddTags
                   - elasticloadbalancing:CreateListener
                   - elasticloadbalancing:CreateLoadBalancer
                   - elasticloadbalancing:CreateTargetGroup
                   - elasticloadbalancing:DeleteListener
                   - elasticloadbalancing:DeleteLoadBalancer
                   - elasticloadbalancing:DeleteTargetGroup
-                  - elasticloadbalancing:DeregisterTargets
                   - elasticloadbalancing:ModifyListener
                   - elasticloadbalancing:ModifyListenerAttributes
                   - elasticloadbalancing:ModifyLoadBalancerAttributes
                   - elasticloadbalancing:ModifyTargetGroup
                   - elasticloadbalancing:ModifyTargetGroupAttributes
-                  - elasticloadbalancing:RegisterTargets
-                  - elasticloadbalancing:RemoveTags
                   - elasticloadbalancing:SetIpAddressType
                   - elasticloadbalancing:SetSecurityGroups
                   - elasticloadbalancing:SetSubnets
@@ -258,6 +312,28 @@ Resources:
                   - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:listener/app/my-test-app/*
                   - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:loadbalancer/app/my-test-app/*
                   - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:targetgroup/my-test-app/*
+              - Sid: TagLoadBalancer
+                Effect: Allow
+                Action: elasticloadbalancing:AddTags
+                Resource:
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:listener/app/my-test-app/*
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:loadbalancer/app/my-test-app/*
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:targetgroup/my-test-app/*
+                Condition:
+                  StringEqualsIfExists:
+                    aws:RequestTag/app: my-test-app
+              - Sid: UntagLoadBalancer
+                Effect: Allow
+                Action: elasticloadbalancing:RemoveTags
+                Resource:
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:listener/app/my-test-app/*
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:loadbalancer/app/my-test-app/*
+                  - !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:targetgroup/my-test-app/*
+                Condition:
+                  ForAllValues:StringNotEquals:
+                    aws:TagKeys: app
+                  "Null":
+                    aws:TagKeys: "false"
               - Sid: OneDnsRecord
                 Effect: Allow
                 Action: route53:ChangeResourceRecordSets
@@ -280,12 +356,161 @@ Resources:
                 Effect: Allow
                 Action: route53:ListHostedZones
                 Resource: "*"
-              - Sid: ReadDeployInputs
-                Effect: Allow
-                Action: ssm:GetParameters
-                Resource:
-                  - arn:aws:ssm:us-east-1::parameter/aws/service/ami-amazon-linux-latest/*
-                  - !Sub arn:aws:ssm:us-east-1:${AWS::AccountId}:parameter/my-test-app/*
+
+  # Part of CloudFormationRole. It is a separate policy only because AWS limits
+  # the size of a role's inline policies.
+  #
+  # Auto Scaling checks ec2:RunInstances with a dry run when a group is created.
+  # Its own service-linked role then launches the instances.
+  ComputePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: my-test-app-cloudformation-compute
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: LaunchSmallInstancesWithImdsV2
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:instance/*
+            Condition:
+              StringEquals:
+                ec2:InstanceType: t9g.nano
+                ec2:MetadataHttpTokens: required
+          - Sid: LaunchFromAmazonImages
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource: arn:aws:ec2:us-east-1::image/*
+            Condition:
+              StringEquals:
+                ec2:Owner: amazon
+          - Sid: LaunchFromOwnTemplate
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:launch-template/*
+              - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:security-group/*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/app: my-test-app
+          - Sid: LaunchInTheseSubnets
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:subnet/*
+            Condition:
+              StringEquals:
+                ec2:SubnetID: !Ref SubnetIds
+          - Sid: LaunchInThisVpc
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:network-interface/*
+            Condition:
+              ArnEquals:
+                ec2:Vpc: !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:vpc/${VpcId}
+          - Sid: LaunchDependencies
+            Effect: Allow
+            Action: ec2:RunInstances
+            Resource:
+              - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:spot-instances-request/*
+              - !Sub arn:aws:ec2:us-east-1:${AWS::AccountId}:volume/*
+          # At most one instance per group. A deploy briefly has two groups.
+          - Sid: CreateGroup
+            Effect: Allow
+            Action: autoscaling:CreateAutoScalingGroup
+            Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+            Condition:
+              StringEquals:
+                aws:RequestTag/app: my-test-app
+              NumericLessThanEquals:
+                autoscaling:MaxSize: "1"
+              Bool:
+                autoscaling:LaunchTemplateVersionSpecified: "true"
+              "Null":
+                autoscaling:LaunchConfigurationName: "true"
+                autoscaling:VPCZoneIdentifiers: "false"
+              ForAllValues:StringEquals:
+                autoscaling:InstanceTypes: t9g.nano
+                autoscaling:TargetCapacityTypes: spot
+                autoscaling:VPCZoneIdentifiers: !Ref SubnetIds
+              ForAllValues:ArnLike:
+                autoscaling:TargetGroupARNs: !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:targetgroup/my-test-app/*
+              ForAllValues:StringLike:
+                autoscaling:TrafficSourceIdentifiers: !Sub arn:aws:elasticloadbalancing:us-east-1:${AWS::AccountId}:targetgroup/my-test-app/*
+          - Sid: UpdateGroup
+            Effect: Allow
+            Action: autoscaling:UpdateAutoScalingGroup
+            Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/app: my-test-app
+              NumericLessThanEqualsIfExists:
+                autoscaling:MaxSize: "1"
+              Bool:
+                autoscaling:LaunchTemplateVersionSpecified: "true"
+              "Null":
+                autoscaling:LaunchConfigurationName: "true"
+              ForAllValues:StringEquals:
+                autoscaling:InstanceTypes: t9g.nano
+                autoscaling:TargetCapacityTypes: spot
+                autoscaling:VPCZoneIdentifiers: !Ref SubnetIds
+          # Deleting a group first shrinks it to zero, without naming a
+          # template. Growing it again needs UpdateGroup, above.
+          - Sid: EmptyGroup
+            Effect: Allow
+            Action: autoscaling:UpdateAutoScalingGroup
+            Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/app: my-test-app
+              NumericEquals:
+                autoscaling:MaxSize: "0"
+          - Sid: ManageOwnGroup
+            Effect: Allow
+            Action:
+              - autoscaling:DeleteAutoScalingGroup
+              - autoscaling:ResumeProcesses
+              - autoscaling:SuspendProcesses
+            Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+            Condition:
+              StringEquals:
+                aws:ResourceTag/app: my-test-app
+          - Sid: TagGroup
+            Effect: Allow
+            Action: autoscaling:CreateOrUpdateTags
+            Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+            Condition:
+              StringEqualsIfExists:
+                aws:RequestTag/app: my-test-app
+          - Sid: UntagGroup
+            Effect: Allow
+            Action: autoscaling:DeleteTags
+            Resource: !Sub arn:aws:autoscaling:us-east-1:${AWS::AccountId}:autoScalingGroup:*:autoScalingGroupName/my-test-app-*
+            Condition:
+              ForAllValues:StringNotEquals:
+                aws:TagKeys: app
+              "Null":
+                aws:TagKeys: "false"
+          - Sid: PassInstanceRole
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !GetAtt InstanceRole.Arn
+            Condition:
+              StringEquals:
+                iam:PassedToService: ec2.amazonaws.com
+          # AWS's own fixed roles, needed once per account if missing.
+          - Sid: ServiceLinkedRoles
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource:
+              - !Sub arn:aws:iam::${AWS::AccountId}:role/aws-service-role/autoscaling.amazonaws.com/AWSServiceRoleForAutoScaling
+              - !Sub arn:aws:iam::${AWS::AccountId}:role/aws-service-role/elasticloadbalancing.amazonaws.com/AWSServiceRoleForElasticLoadBalancing
+              - !Sub arn:aws:iam::${AWS::AccountId}:role/aws-service-role/spot.amazonaws.com/AWSServiceRoleForEC2Spot
+            Condition:
+              StringEquals:
+                iam:AWSServiceName:
+                  - autoscaling.amazonaws.com
+                  - elasticloadbalancing.amazonaws.com
+                  - spot.amazonaws.com
 
   # Who: the EC2 instance.
   # Can: download the app, and accept Session Manager connections.
@@ -308,7 +533,7 @@ Resources:
               - Sid: DownloadApp
                 Effect: Allow
                 Action: s3:GetObject
-                Resource: !Sub ${AssetBucket.Arn}/*
+                Resource: !Sub ${AssetBucket.Arn}/binaries/*
               - Sid: SessionManager
                 Effect: Allow
                 Action:

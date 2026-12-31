@@ -10,7 +10,21 @@ other CDK apps. [setup.yaml](setup.yaml) creates roles that reach only this one.
 It needs the GitHub OIDC provider (`token.actions.githubusercontent.com`) that
 your account already uses for GitHub Actions.
 
-1. Create the roles, certificate and asset bucket. From the repository root:
+## Steps
+
+1. Find your default VPC and its subnets:
+
+   ```sh
+   VPC_ID=$(aws ec2 describe-vpcs --region us-east-1 \
+     --filters Name=is-default,Values=true \
+     --query 'Vpcs[0].VpcId' --output text)
+   SUBNET_IDS=$(aws ec2 describe-subnets --region us-east-1 \
+     --filters Name=vpc-id,Values=$VPC_ID \
+     --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+   echo "$VPC_ID $SUBNET_IDS"
+   ```
+
+2. Create the roles, certificate and asset bucket. From the repository root:
 
    ```sh
    aws cloudformation deploy \
@@ -18,12 +32,15 @@ your account already uses for GitHub Actions.
      --stack-name my-test-app-setup \
      --template-file iam/setup.yaml \
      --capabilities CAPABILITY_NAMED_IAM \
-     --parameter-overrides HostedZoneId=YOUR_HOSTED_ZONE_ID
+     --parameter-overrides \
+       HostedZoneId=YOUR_HOSTED_ZONE_ID \
+       VpcId=$VPC_ID \
+       SubnetIds=$SUBNET_IDS
    ```
 
    It waits for the certificate to be validated through DNS.
 
-2. Get the new role's ARN:
+3. Get the new role's ARN:
 
    ```sh
    aws cloudformation describe-stacks \
@@ -32,28 +49,86 @@ your account already uses for GitHub Actions.
      --query 'Stacks[0].Outputs[0].OutputValue' --output text
    ```
 
-3. In GitHub, under Settings > Secrets and variables > Actions, save it as a
+4. In GitHub, under Settings > Secrets and variables > Actions, save it as a
    **secret** named `AWS_DEPLOY_ROLE_ARN`.
 
-4. When you want merges to deploy, add a **variable** named `DEPLOY_ON_MERGE`
+5. When you want merges to deploy, add a **variable** named `DEPLOY_ON_MERGE`
    with the value `true`. Without it, merges don't touch AWS.
 
-To change permissions later, edit `setup.yaml` and run step 1 again.
+To change permissions later, edit `setup.yaml` and repeat steps 1 and 2. Do the
+same if you add a subnet to the default VPC.
+
+| Parameter | Value |
+|---|---|
+| `HostedZoneId` | The Route 53 zone that contains the domain |
+| `VpcId` | The default VPC. The app can't use any other |
+| `SubnetIds` | The subnets instances may launch in |
+| `DomainName` | Optional. Defaults to `hello.vmtrooper.com` |
+| `GitHubSubject` | Optional. The repository and branch that may deploy |
+
+If you copy this project, also change the names at the top of
+`infra/lib/app-stack.ts`.
 
 ## Roles
 
 | Role | Used by | Can do |
 |---|---|---|
-| `my-test-app-github` | Workflows on `main` in this repository | Upload the app, and deploy or delete the `my-test-app` stack |
+| `my-test-app-github` | The deploy and destroy jobs, on `main` only | Deploy or delete the `my-test-app` stack, upload to `binaries/` and `templates/`, delete from `binaries/`, and update one deployment record |
 | `my-test-app-cloudformation` | CloudFormation | Manage this app's load balancer, instance group, security groups and one DNS record |
-| `my-test-app-instance` | The EC2 instance | Download the app, and accept Session Manager connections |
+| `my-test-app-instance` | The EC2 instance | Download from `binaries/`, and accept Session Manager connections |
 
-None of them can create or change IAM policies. A few read-only and
-create-time actions are account-wide where AWS offers no narrower control.
+None of them can create or change IAM policies.
+
+## What the CloudFormation role is limited to
+
+- **Instances:** `t9g.nano`, with IMDSv2, from an AMI that Amazon publishes, in
+  the subnets you chose.
+- **Auto Scaling groups:** named `my-test-app-*`, with at most one instance each,
+  a numbered launch template version, and this app's target group. A deploy
+  briefly has two groups, so the limit is per group.
+- **Security groups and launch templates:** only those created with the tag
+  `app=my-test-app`. The role can't tag existing resources to gain control of
+  them, or change or remove that tag from its own EC2 resources.
+- **Load balancer:** only the one named `my-test-app`, and its target group.
+- **DNS:** only the `A` record for the app's domain.
+- **Region:** `us-east-1`, apart from IAM and Route 53, which are global.
+
+Launch template versions must be numbered because
+[Auto Scaling checks permissions only when a group is created or updated](https://docs.aws.amazon.com/autoscaling/ec2/userguide/ec2-auto-scaling-launch-template-permissions.html).
+With `$Latest`, someone could change the template afterwards and skip the check.
+
+## What IAM can't enforce here
+
+- **Reads are account-wide.** AWS has no narrower control for most `Describe`
+  actions, so they are limited by action and region. The GitHub role can
+  therefore read the user data of every launch template in the region.
+- **Amazon Linux 2023 only.** IAM can require an Amazon-owned AMI, but can't
+  match an AMI by name. The stack chooses the Amazon Linux 2023 ARM64 image.
+- **Instance type overrides.** AWS says a group can bypass the instance type
+  limit by using attribute-based instance selection. It would still be limited
+  to one instance.
+- **Spot only.** AWS doesn't document which purchase type Auto Scaling reports
+  in its permission check, so requiring Spot there could block deploys. The
+  stack sets Spot, and a test checks it.
+- **Launching outside Auto Scaling.** The role needs `ec2:RunInstances` for
+  Auto Scaling's check. AWS documents no reliable way to tell the two apart. A
+  direct launch would face the same instance, network and AMI limits.
+- **The number of groups.** IAM can limit a group's size, but not how many exist.
+- **Which target group a listener uses.** IAM checks the listener and load
+  balancer, not the listener's target.
+- **Security group rules.** IAM can't check their contents. A test checks that
+  only the load balancer can reach the app.
+
+If a deploy fails with `AccessDenied`, the CloudFormation event names the missing
+action. Add it to the narrowest matching statement in `setup.yaml`.
 
 ## Removing everything
 
-Run the **Destroy** workflow first. Then empty the
-`my-test-app-assets-ACCOUNT_ID-us-east-1` bucket and delete the
-`my-test-app-setup` stack. The certificate's validation record may remain in
-Route 53, and you can delete it by hand.
+1. Run the **Destroy** workflow and wait for it to finish.
+2. Disable the **Destroy** workflow in the Actions tab, so it stops running at
+   night.
+3. Empty the `my-test-app-assets-ACCOUNT_ID-us-east-1` bucket.
+4. Delete the `my-test-app-setup` stack.
+5. Optionally, delete the certificate's validation record from Route 53, in case
+   it is still there.
+6. Delete the `AWS_DEPLOY_ROLE_ARN` secret in GitHub.

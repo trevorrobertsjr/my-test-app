@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { CfnOutput, Duration, Stack, Tags, type StackProps } from 'aws-cdk-lib';
 import * as autoscaling from 'aws-cdk-lib/aws-autoscaling';
 import * as acm from 'aws-cdk-lib/aws-certificatemanager';
@@ -9,6 +11,7 @@ import * as targets from 'aws-cdk-lib/aws-route53-targets';
 import * as assets from 'aws-cdk-lib/aws-s3-assets';
 import * as ssm from 'aws-cdk-lib/aws-ssm';
 import type { Construct } from 'constructs';
+import { BINARY_ASSET_NAME } from './synthesizer.ts';
 
 export const REGION = 'us-east-1';
 export const DOMAIN_NAME = 'hello.vmtrooper.com';
@@ -45,7 +48,12 @@ export class AppStack extends Stack {
       description: 'my-test-app instance',
     });
 
-    const binary = new assets.Asset(this, 'Binary', { path: props.binaryPath });
+    const binary = new assets.Asset(this, 'Binary', {
+      path: props.binaryPath,
+      displayName: BINARY_ASSET_NAME,
+    });
+    // CDK's asset hash is not the file's SHA-256, so calculate that separately.
+    const binarySha256 = createHash('sha256').update(readFileSync(props.binaryPath)).digest('hex');
 
     const launchTemplate = new ec2.LaunchTemplate(this, 'LaunchTemplate', {
       instanceType: new ec2.InstanceType(INSTANCE_TYPE),
@@ -85,6 +93,7 @@ export class AppStack extends Stack {
       'set -euo pipefail',
       `trap '/opt/aws/bin/cfn-signal -e $? --stack ${this.stackName} --resource ${groupLogicalId} --region ${REGION}' EXIT`,
       `aws s3 cp ${binary.s3ObjectUrl} /usr/local/bin/my-test-app --region ${REGION}`,
+      `echo '${binarySha256}  /usr/local/bin/my-test-app' | sha256sum --check`,
       'chmod 755 /usr/local/bin/my-test-app',
       "cat > /etc/systemd/system/my-test-app.service <<'UNIT'",
       '[Unit]',
@@ -145,5 +154,7 @@ export class AppStack extends Stack {
     });
 
     new CfnOutput(this, 'Url', { value: `https://${DOMAIN_NAME}` });
+    new CfnOutput(this, 'BinaryObjectKey', { value: binary.s3ObjectKey });
+    new CfnOutput(this, 'BinarySha256', { value: binarySha256 });
   }
 }

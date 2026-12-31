@@ -1,31 +1,40 @@
 name: Destroy
 
-# Removes the running environment. Safe to run when nothing is deployed.
+# Removes the running environment, every night and on demand. Safe to run when
+# nothing is deployed. The my-test-app-setup stack and its contents are kept.
 on:
+  schedule:
+    - cron: "0 0 * * *"
+      timezone: America/New_York
   workflow_dispatch:
 
-permissions:
-  id-token: write
+permissions: {}
 
+# Shared with deploy.yml. See the note there about "queue: max".
 concurrency:
   group: my-test-app-environment
   cancel-in-progress: false
+  queue: max
 
 jobs:
   destroy:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      id-token: write
     steps:
-      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+      - id: aws
+        uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
         with:
           role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
           aws-region: us-east-1
           mask-aws-account-id: true
 
       - name: Delete the stack
+        env:
+          ACCOUNT_ID: ${{ steps.aws.outputs.aws-account-id }}
         run: |
-          account=$(aws sts get-caller-identity --query Account --output text)
           aws cloudformation delete-stack --stack-name my-test-app \
-            --role-arn "arn:aws:iam::${account}:role/my-test-app-cloudformation"
+            --role-arn "arn:aws:iam::${ACCOUNT_ID}:role/my-test-app-cloudformation"
           aws cloudformation wait stack-delete-complete --stack-name my-test-app
