@@ -1,11 +1,14 @@
 name: Check
 
+# Runs on every pull request, and again inside deploy.yml before a deploy.
 on:
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
+# A ruleset on main can require these jobs by name, so keep the names.
 jobs:
   app:
     runs-on: ubuntu-24.04-arm # same as the deploy, to prove the binary builds

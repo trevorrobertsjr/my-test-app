@@ -15,7 +15,8 @@ It is a demo, so it is meant to be started and destroyed on demand.
 ```mermaid
 flowchart TD
   subgraph GitHub Actions
-    build["Build job<br/>no AWS access"] -->|"binary and checksum<br/>(temporary artifact)"| deploy["Deploy job"]
+    check["Check job<br/>no AWS access"] -->|"tests passed"| deploy["Deploy job"]
+    build["Build job<br/>no AWS access"] -->|"binary and checksum<br/>(temporary artifact)"| deploy
   end
   deploy -->|"signs in with OIDC"| role["GitHub role"]
   role -->|"CDK uploads the binary"| s3[("S3 bucket")]
@@ -33,8 +34,9 @@ flowchart TD
 2. Merge it. If the `DEPLOY_ON_MERGE` variable is `true`, the **Deploy**
    workflow deploys it to https://hello.vmtrooper.com. You can also run
    **Deploy** from the Actions tab at any time.
-3. The **build job** compiles the app. It runs third-party Rust code, so it can't
-   sign in to AWS.
+3. The **check job** runs the same tests as the pull request, while the **build
+   job** compiles the app. Both run third-party code, so they can't sign in to
+   AWS. If either fails, the deploy stops here.
 4. The **deploy job** checks the binary's SHA-256 checksum. CDK uploads that
    exact file to S3 and updates the stack.
 5. The job checks the file in S3 and waits for the new instance. The load
