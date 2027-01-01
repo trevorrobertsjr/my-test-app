@@ -18,6 +18,16 @@ concurrency:
   queue: max
 
 jobs:
+  # The same tests as on a pull request. They run third-party code, so this job
+  # gets no AWS access and no secrets either.
+  check:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' || vars.DEPLOY_ON_MERGE == 'true')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/check.yml
+
   # Compiles third-party Rust code, so it gets no AWS access of any kind.
   build:
     if: >-
@@ -59,9 +69,10 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-  # Deploys the build job's binary. It never compiles the app.
+  # Deploys the build job's binary. It never compiles the app. It is skipped if
+  # any test or the build fails, so nothing reaches AWS.
   deploy:
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:

@@ -1,7 +1,8 @@
 # Testing
 
 `npm test` in `infra/` and `cargo test` in `app/` need no AWS access. The
-**Check** workflow runs both on every pull request.
+**Check** workflow runs both on every pull request, and **Deploy** runs them
+again before it touches AWS.
 
 "Offline" below means an automated test with a fake AWS or a small stand-in for
 IAM's rules. Those catch mistakes in this repository. They don't prove how AWS

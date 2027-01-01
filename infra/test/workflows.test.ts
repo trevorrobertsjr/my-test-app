@@ -6,8 +6,10 @@ import { test } from 'node:test';
 const read = (name: string) => readFileSync(join(import.meta.dirname, '../../.github/workflows', name), 'utf8');
 const deploy = read('deploy.yml');
 const destroy = read('destroy.yml');
+const check = read('check.yml');
 const [header = '', jobs = ''] = deploy.split('\njobs:\n');
-const [buildJob = '', deployJob = ''] = jobs.split('\n  deploy:\n');
+const [beforeDeploy = '', deployJob = ''] = jobs.split('\n  deploy:\n');
+const [checkJob = '', buildJob = ''] = beforeDeploy.split('\n  build:\n');
 
 test('the build job cannot reach AWS', () => {
   assert.match(header, /^permissions: \{\}$/m);
@@ -15,8 +17,20 @@ test('the build job cannot reach AWS', () => {
   assert.doesNotMatch(buildJob, /id-token: write|secrets\.|configure-aws-credentials/);
 });
 
+test('a deploy needs the pull request tests to pass, without giving them AWS access', () => {
+  assert.match(checkJob, /^    uses: \.\/\.github\/workflows\/check\.yml$/m);
+  assert.match(checkJob, /permissions:\n      contents: read\n    \w/);
+  assert.doesNotMatch(checkJob, /id-token|secrets:/);
+  assert.match(deployJob, /^    needs: \[check, build\]$/m);
+  assert.doesNotMatch(deployJob, /^    if:/m); // an "if" here could run the job after a failed test
+  assert.match(check, /^  pull_request:$/m);
+  assert.match(check, /^  workflow_call:$/m);
+  assert.doesNotMatch(check, /continue-on-error|\|\| true/);
+  // The ruleset on main requires these exact names.
+  assert.deepEqual([...check.matchAll(/^  (\w+):\n    runs-on/gm)].map((match) => match[1]), ['app', 'infra']);
+});
+
 test('the deploy job uses the build job\'s binary and never compiles', () => {
-  assert.match(deployJob, /needs: build/);
   assert.match(deployJob, /download-artifact@/);
   assert.match(deployJob, /sha256sum --check/);
   assert.match(deployJob, /APP_BINARY: .*binary\/my-test-app\.bin/);
@@ -47,7 +61,8 @@ test('teardown runs at midnight in New York and only names the app stack', () =>
 });
 
 test('every action is pinned to a full commit', () => {
-  for (const workflow of [deploy, destroy, read('check.yml')]) {
-    for (const [, action] of workflow.matchAll(/uses: (\S+)/g)) assert.match(action!, /@[0-9a-f]{40}$/);
+  for (const workflow of [deploy, destroy, check]) {
+    // "./" is a file in this repository, at the same commit.
+    for (const [, action] of workflow.matchAll(/uses: (?!\.\/)(\S+)/g)) assert.match(action!, /@[0-9a-f]{40}$/);
   }
 });
